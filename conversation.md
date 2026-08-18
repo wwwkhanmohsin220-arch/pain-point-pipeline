@@ -36,3 +36,14 @@ ok now i need u to update this file and make it more organized @[c:\Users\ahmad\
 
 **Antigravity:**
 I have reorganized [`docs/mohsin-work-log.md`](file:///c:/Users/ahmad/pain-point-pipeline/docs/mohsin-work-log.md) based on the phases detailed in [`docs/work-division.md`](file:///c:/Users/ahmad/pain-point-pipeline/docs/work-division.md) and [`docs/roadmap.md`](file:///c:/Users/ahmad/pain-point-pipeline/docs/roadmap.md). I checked off the completed foundational work in Phase 1 (Reddit scraper, base scraper, cleaning/normalization helpers) and structured the backlog for Phase 2 (API sources), Phase 3 (browser sources), and Phase 4 (dedup and handoff). Let me know what you'd like to work on next!
+
+**User:**
+i dont see any reasonable change in the log file i need it to be better its a markdown for what i need to do and whats left phase,md
+
+**Antigravity:**
+Understood! I redesigned [`docs/mohsin-work-log.md`](file:///c:/Users/ahmad/pain-point-pipeline/docs/mohsin-work-log.md) to act as a master roadmap tracking tool. It now features:
+1. **High-Level Status Overview**: A status table with percentage completion for each Phase.
+2. **Phase-by-Phase Breakdown**: Explicitly categorized list separating "**What is Done**" from "**What's Left to Do**" for each phase.
+3. **Specific Tasks**: Action items with exact file paths (like HN scraper, GitHub Issues scraper, Playwright-based browser scrapers, etc.) that need update, integration, or implementation.
+
+Let me know if this format is much clearer and what we should tackle first (e.g., GitHub scraper or HN scraper normalization).
