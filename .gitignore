@@ -1,0 +1,9 @@
+.env
+upwork_profile/
+upwork_auth_state.json
+watermarks.json
+*.log
+__pycache__/
+*.pyc
+.agents/
+scratch/
