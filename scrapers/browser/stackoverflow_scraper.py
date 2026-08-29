@@ -53,8 +53,11 @@ class StackOverflowScraper(BaseScraper):
                     headless=headless,
                     args=[
                         "--no-sandbox",
+                        "--disable-setuid-sandbox",
                         "--disable-dev-shm-usage",
                         "--disable-gpu",
+                        "--disable-software-rasterizer",
+                        "--disable-extensions",
                         "--disable-blink-features=AutomationControlled",
                     ]
                 )
@@ -75,49 +78,8 @@ class StackOverflowScraper(BaseScraper):
                     watermark_key = f"stackoverflow:{topic}"
                     watermark = self._load_watermark(watermark_key)
 
-                    # Discover StackOverflow thread URLs via DuckDuckGo HTML search
-                    query = f"site:stackoverflow.com/questions/ {topic}"
-                    search_url = f"https://html.duckduckgo.com/html/?{urllib.parse.urlencode({'q': query})}"
-                    
-                    print(f"Discovering StackOverflow thread URLs via DDG: {search_url}")
-                    thread_urls: List[str] = []
-                    try:
-                        req = urllib.request.Request(
-                            search_url,
-                            headers={
-                                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                                               "AppleWebKit/537.36 (KHTML, like Gecko) "
-                                               "Chrome/122.0.0.0 Safari/537.36"
-                            }
-                        )
-                        with urllib.request.urlopen(req, timeout=15) as response:
-                            html = response.read().decode("utf-8")
-                            print(f"DEBUG: DDG Response content length: {len(html)}")
-                            soup = BeautifulSoup(html, "html.parser")
-                            results = soup.find_all("div", class_="result")
-                            print(f"DEBUG: DDG Results found: {len(results)}")
-                            
-                            for r in results:
-                                title_el = r.find("a", class_="result__url")
-                                if title_el:
-                                    href = title_el.get("href", "")
-                                    target_url = ""
-                                    if "uddg=" in href:
-                                        parsed_href = urllib.parse.urlparse(href)
-                                        query_params = urllib.parse.parse_qs(parsed_href.query)
-                                        if "uddg" in query_params:
-                                            target_url = query_params["uddg"][0]
-                                    elif "stackoverflow.com/questions/" in href:
-                                        target_url = href
-                                        
-                                    if target_url and "stackoverflow.com/questions/" in target_url:
-                                        target_url = target_url.split("?")[0].split("#")[0]
-                                        if target_url not in thread_urls:
-                                            thread_urls.append(target_url)
-                    except Exception as e:
-                        print(f"Error discovering threads via DuckDuckGo: {e}")
-                        continue
-
+                    # Discover StackOverflow thread URLs via Yahoo search over urllib
+                    thread_urls = self._discover_thread_urls_via_yahoo(topic=topic, limit=limit)
                     print(f"Found {len(thread_urls)} thread URLs for topic '{topic}'")
                     
                     topic_records: List[Dict[str, Any]] = []
@@ -420,6 +382,53 @@ class StackOverflowScraper(BaseScraper):
             records.append(normalize_record(record))
 
         return records
+
+    def _discover_thread_urls_via_yahoo(self, *, topic: str, limit: int) -> List[str]:
+        """Find public StackOverflow question thread URLs via Yahoo search."""
+        query = f'"{topic}" stackoverflow questions'
+        search_url = f"https://search.yahoo.com/search?p={urllib.parse.quote(query)}"
+        print(f"Discovering StackOverflow thread URLs via Yahoo: {search_url}")
+
+        thread_urls: List[str] = []
+        try:
+            req = urllib.request.Request(
+                search_url,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/122.0.0.0 Safari/537.36"
+                    )
+                },
+            )
+            with urllib.request.urlopen(req, timeout=15) as response:
+                html = response.read().decode("utf-8", errors="ignore")
+
+            soup = BeautifulSoup(html, "html.parser")
+            links = soup.find_all("a", href=True)
+
+            for a in links:
+                href = a["href"]
+                target_url = ""
+                if "r.search.yahoo.com" in href:
+                    match = re.search(r"/RU=([^/]+)", href)
+                    if match:
+                        target_url = urllib.parse.unquote(match.group(1))
+                elif "stackoverflow.com/questions/" in href:
+                    target_url = href
+
+                if not target_url or "stackoverflow.com/questions/" not in target_url:
+                    continue
+
+                target_url = target_url.split("?")[0].split("#")[0].rstrip("/")
+                if target_url not in thread_urls:
+                    thread_urls.append(target_url)
+                if len(thread_urls) >= limit:
+                    break
+        except Exception as e:
+            print(f"Error discovering StackOverflow thread URLs via Yahoo: {e}")
+
+        return thread_urls
 
 
 def hashlib_id(value: str) -> str:

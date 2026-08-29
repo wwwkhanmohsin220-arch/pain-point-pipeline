@@ -23,23 +23,26 @@ class G2Scraper(BaseScraper):
 
     def scrape(self, *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
         """Collect review records for default or user-provided software products."""
-        products = kwargs.get("products") or ["zoom", "slack"]
+        products = kwargs.get("products") or kwargs.get("topics") or ["trello", "slack"]
         limit = int(kwargs.get("limit", 10))
-        return self.scrape_products(products=products, limit=limit)
+        headless = kwargs.get("headless", self.headless)
+        return self.scrape_products(products=products, limit=limit, headless=headless)
 
     def scrape_products(
         self,
         *,
         products: List[str],
         limit: int = 10,
+        headless: Optional[bool] = None,
     ) -> List[Dict[str, Any]]:
         """Scrape review pages for each product, respecting watermarks."""
         records: List[Dict[str, Any]] = []
+        is_headless = self.headless if headless is None else headless
 
         try:
             with sync_playwright() as p:
                 browser = p.chromium.launch(
-                    headless=self.headless,
+                    headless=is_headless,
                     args=[
                         "--no-sandbox",
                         "--disable-dev-shm-usage",
@@ -87,15 +90,8 @@ class G2Scraper(BaseScraper):
                     
                     print(f"Page loaded. Title: {page.title()}")
                     if "captcha" in title or "g2.com" == title or "attention required" in title or "just a moment" in title:
-                        if self.headless:
-                            print(f"Blocked by CAPTCHA in headless mode for product: {product}")
-                            continue
-                        else:
-                            print("=" * 80)
-                            print("WARNING: DataDome CAPTCHA/Challenge detected!")
-                            print("Please solve the CAPTCHA in the opened Chromium window.")
-                            print("=" * 80)
-                            input("Once the review page loads, press ENTER here to continue...")
+                        print(f"G2 CAPTCHA/Challenge detected for product: {product}. Skipping product without blocking.")
+                        continue
 
                     # Scroll down to trigger lazy loading of reviews
                     for _ in range(10):

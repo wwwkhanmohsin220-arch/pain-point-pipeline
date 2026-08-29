@@ -13,9 +13,11 @@ class BaseScraper(ABC):
     """Common helpers for source-specific scrapers."""
 
     source_name: str
+    ignore_watermarks: bool
 
-    def __init__(self, source_name: str) -> None:
+    def __init__(self, source_name: str, ignore_watermarks: bool = False) -> None:
         self.source_name = source_name
+        self.ignore_watermarks = ignore_watermarks
         # base_scraper.py is in scrapers/, .env and watermarks.json are in parent directory
         base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.watermarks_path = os.path.join(base_dir, "watermarks.json")
@@ -71,6 +73,8 @@ class BaseScraper(ABC):
 
     def _load_watermark(self, key: str) -> Optional[str]:
         """Read a watermark timestamp from the local watermarks.json file."""
+        if getattr(self, "ignore_watermarks", False):
+            return None
         try:
             if os.path.exists(self.watermarks_path):
                 with open(self.watermarks_path, "r", encoding="utf-8") as f:

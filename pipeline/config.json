@@ -1,0 +1,148 @@
+{
+  "settings": {
+    "default_timeout_seconds": 90,
+    "api_max_workers": 4
+  },
+  "scrapers": {
+    "hackernews": {
+      "enabled": true,
+      "topics": [
+        "Show HN frustrating",
+        "Ask HN alternative to",
+        "missing feature",
+        "broken workflow",
+        "too expensive"
+      ],
+      "limit": 30,
+      "pages": 2,
+      "timeout_seconds": 60
+    },
+    "indiehackers": {
+      "enabled": true,
+      "topics": [
+        "saas pain",
+        "churn problem",
+        "pricing frustration",
+        "automation gap",
+        "integration broken"
+      ],
+      "limit": 20,
+      "timeout_seconds": 90
+    },
+    "github": {
+      "enabled": true,
+      "repositories": [
+        "microsoft/vscode",
+        "supabase/supabase",
+        "n8n-io/n8n",
+        "strapi/strapi",
+        "calcom/cal.com"
+      ],
+      "limit": 30,
+      "state": "open",
+      "timeout_seconds": 45
+    },
+    "reddit": {
+      "enabled": true,
+      "subreddits": [
+        "SaaS",
+        "Entrepreneur",
+        "smallbusiness",
+        "webdev",
+        "programming"
+      ],
+      "limit": 20,
+      "sort": "hot",
+      "timeout_seconds": 90
+    },
+    "freelancer": {
+      "enabled": true,
+      "topics": [
+        "python automation bug",
+        "api integration error",
+        "web scraping issue",
+        "database migration problem"
+      ],
+      "limit": 15,
+      "timeout_seconds": 90
+    },
+    "stackoverflow": {
+      "enabled": true,
+      "topics": [
+        "slow performance",
+        "memory leak",
+        "authentication error",
+        "rate limit exceeded",
+        "api timeout"
+      ],
+      "limit": 3,
+      "timeout_seconds": 120
+    },
+    "quora": {
+      "enabled": true,
+      "topics": [
+        "best alternative to salesforce",
+        "slack problems",
+        "jira complaints",
+        "best crm for small business"
+      ],
+      "limit": 5,
+      "timeout_seconds": 90
+    },
+    "g2": {
+      "enabled": true,
+      "products": [
+        "trello",
+        "zoom",
+        "slack",
+        "notion"
+      ],
+      "limit": 10,
+      "timeout_seconds": 120
+    },
+    "capterra": {
+      "enabled": true,
+      "products": [
+        "trello",
+        "slack",
+        "notion",
+        "monday.com"
+      ],
+      "limit": 5,
+      "timeout_seconds": 90
+    },
+    "appsumo": {
+      "enabled": true,
+      "topics": [
+        "crm",
+        "email marketing",
+        "lead generation",
+        "ai automation"
+      ],
+      "limit": 5,
+      "timeout_seconds": 90
+    },
+    "producthunt": {
+      "enabled": true,
+      "topics": [
+        "productivity",
+        "developer tools",
+        "automation",
+        "analytics"
+      ],
+      "limit": 5,
+      "timeout_seconds": 90
+    },
+    "fiverr": {
+      "enabled": true,
+      "topics": [
+        "python script fix",
+        "api not working",
+        "automation error",
+        "shopify bug fix"
+      ],
+      "limit": 2,
+      "timeout_seconds": 90
+    }
+  }
+}

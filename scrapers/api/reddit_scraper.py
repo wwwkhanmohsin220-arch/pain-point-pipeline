@@ -26,12 +26,24 @@ class RedditScraper(BaseScraper):
         )
 
     def scrape(self, *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
+        subreddits = kwargs.get("subreddits") or kwargs.get("topics")
         subreddit_name = kwargs.get("subreddit_name")
-        if not subreddit_name:
-            raise ValueError("subreddit_name is required")
         limit = int(kwargs.get("limit", 25))
         sort = kwargs.get("sort", "hot")
-        return self.scrape_subreddit(subreddit_name=subreddit_name, limit=limit, sort=sort)
+
+        if subreddit_name and not subreddits:
+            subreddits = [subreddit_name]
+        elif not subreddits:
+            subreddits = ["SaaS", "Entrepreneur", "smallbusiness"]
+
+        if isinstance(subreddits, str):
+            subreddits = [subreddits]
+
+        all_records: List[Dict[str, Any]] = []
+        for sub in subreddits:
+            records = self.scrape_subreddit(subreddit_name=sub, limit=limit, sort=sort)
+            all_records.extend(records)
+        return all_records
 
     def scrape_subreddit(
         self,

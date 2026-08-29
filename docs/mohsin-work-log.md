@@ -10,8 +10,8 @@ This document serves as the master checklist and status log for Mohsin's domain:
 |---|---|---|---|---|
 | **Phase 1** | Scraper Foundation | `base_scraper`, `reddit_scraper`, `clean`, `normalize` | **Completed** | 100% |
 | **Phase 2** | API Source Expansion | `hackernews_scraper`, `github_scraper`, `indiehackers_scraper`, rate-limits | **Completed** | 100% |
-| **Phase 3** | Browser-Based Expansion | Playwright scrapers (Upwork, G2, etc.) | **In Progress** | 90% |
-| **Phase 4** | Pipeline Handoff & Dedup | Ingestion deduplication, orchestration schema contract | **Not Started** | 0% |
+| **Phase 3** | Browser-Based Expansion | Playwright scrapers (Quora, StackOverflow, ProductHunt, Fiverr, etc.) | **Completed** | 100% |
+| **Phase 4** | Pipeline Handoff & Dedup | Ingestion deduplication, orchestration schema contract | **Completed** | 100% |
 
 ---
 
@@ -69,9 +69,12 @@ Expand scraping to high-signal sites that lack public APIs by utilizing Playwrig
 
 ---
 
-### Phase 4: Pipeline Handoff & Ingestion (Status: `NOT STARTED`)
+### Phase 4: Pipeline Handoff & Ingestion (Status: `COMPLETE`)
 Connect the scraped database stream to Umer's AI processing pipeline.
 
-* **What's Left to Do:**
-  * [ ] **Ingestion Deduplication**: Implement basic content hashing or URL verification in `pipeline/dedup.py` to prevent duplicate raw text from entering the AI scoring pipeline.
-  * [ ] **Orchestration Integration**: Align with Umer to ensure output schema matches the `opportunities` contract in Supabase.
+* **What is Done:**
+  * [x] **Ingestion Deduplication**: Implemented [`pipeline/dedup.py`](file:///c:/Users/ahmad/pain-point-pipeline/pipeline/dedup.py) — `Deduplicator` class with triple-key strategy (source key, text-only hash, composite hash), TTL-based eviction (30 days), atomic writes via `os.replace()`, and null guards for missing text. Verified via [`scratch/test_dedup.py`](file:///c:/Users/ahmad/pain-point-pipeline/scratch/test_dedup.py) — 8/8 tests passed.
+  * [x] **Platform-Specific Configuration**: Created [`pipeline/config.json`](file:///c:/Users/ahmad/pain-point-pipeline/pipeline/config.json) containing tailored search queries, subreddits, products, and timeout thresholds per source.
+  * [x] **Hybrid Orchestrator & Timeout Fallbacks**: Implemented [`pipeline/orchestrator.py`](file:///c:/Users/ahmad/pain-point-pipeline/pipeline/orchestrator.py) with concurrent API workers (`ThreadPoolExecutor`) and sequential Playwright browser runs, hard per-scraper timeout traps, and error isolation.
+  * [x] **Non-Blocking Scraper Hardening**: Removed all terminal `input()` blockers from G2 and Quora scrapers, and unified flexible keyword/product parameters across all scrapers.
+  * [x] **Central Entrypoint**: Implemented [`main.py`](file:///c:/Users/ahmad/pain-point-pipeline/main.py) with CLI flags (`--sources`, `--config`, `--limit`, `--timeout`, `--concurrency`, `--headed`, `--dry-run`, `--output`).

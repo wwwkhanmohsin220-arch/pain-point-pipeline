@@ -62,8 +62,11 @@ class QuoraScraper(BaseScraper):
                     headless=headless,
                     args=[
                         "--no-sandbox",
+                        "--disable-setuid-sandbox",
                         "--disable-dev-shm-usage",
                         "--disable-gpu",
+                        "--disable-software-rasterizer",
+                        "--disable-extensions",
                         "--disable-blink-features=AutomationControlled",
                     ]
                 )
@@ -103,15 +106,8 @@ class QuoraScraper(BaseScraper):
                         # Check for captcha or challenge wall
                         title = (page.title() or "").lower()
                         if "captcha" in title or "attention required" in title or "just a moment" in title:
-                            if headless:
-                                print(f"Quora CAPTCHA detected in headless mode for: {url}")
-                                continue
-                            else:
-                                print("=" * 80)
-                                print("WARNING: Quora CAPTCHA/Challenge detected!")
-                                print("Please solve it in the opened browser window.")
-                                print("=" * 80)
-                                input("Press ENTER here once the question page has loaded...")
+                            print(f"Quora CAPTCHA detected for: {url}. Skipping without blocking.")
+                            continue
 
                         # Parse HTML content
                         quora_html = page.content()
@@ -228,15 +224,8 @@ class QuoraScraper(BaseScraper):
                     # Check for captcha
                     title = (page.title() or "").lower()
                     if "captcha" in title or "attention required" in title or "just a moment" in title:
-                        if headless:
-                            print(f"Quora CAPTCHA detected in headless mode for: {url}")
-                            continue
-                        else:
-                            print("=" * 80)
-                            print("WARNING: Quora CAPTCHA/Challenge detected!")
-                            print("Please solve it in the opened browser window.")
-                            print("=" * 80)
-                            input("Press ENTER here once the question page has loaded...")
+                        print(f"Quora CAPTCHA detected for: {url}. Skipping without blocking.")
+                        continue
 
                     quora_html = page.content()
                     items = self._parse_quora_json_ld(quora_html, url)

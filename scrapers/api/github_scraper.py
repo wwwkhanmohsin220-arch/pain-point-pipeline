@@ -23,9 +23,11 @@ class GitHubScraper(BaseScraper):
         self.user_agent = "pain-point-pipeline/0.1"
 
     def scrape(self, *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
-        repositories = kwargs.get("repositories")
-        if not repositories:
-            raise ValueError("repositories list is required")
+        repositories = kwargs.get("repositories") or kwargs.get("topics") or [
+            "microsoft/vscode",
+            "supabase/supabase",
+            "n8n-io/n8n",
+        ]
         if isinstance(repositories, str):
             repositories = [repositories]
 

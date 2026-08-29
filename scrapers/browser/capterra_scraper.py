@@ -27,8 +27,8 @@ class CapterraScraper(BaseScraper):
 
     def scrape(self, *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
         """Collect review records for default or user-provided topics."""
-        topics = kwargs.get("topics") or [
-            "project management",
+        topics = kwargs.get("topics") or kwargs.get("products") or [
+            "Project Management Cloud",
             "crm",
             "email marketing",
         ]
@@ -76,47 +76,8 @@ class CapterraScraper(BaseScraper):
                     watermark_key = f"capterra:{topic}"
                     watermark = self._load_watermark(watermark_key)
 
-                    # Discover Capterra product URLs via DuckDuckGo HTML search
-                    query = f"site:capterra.com/p/ {topic}"
-                    search_url = f"https://html.duckduckgo.com/html/?{urllib.parse.urlencode({'q': query})}"
-                    
-                    print(f"Discovering Capterra product URLs via DDG: {search_url}")
-                    product_urls: List[str] = []
-                    try:
-                        req = urllib.request.Request(
-                            search_url,
-                            headers={
-                                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                                               "AppleWebKit/537.36 (KHTML, like Gecko) "
-                                               "Chrome/122.0.0.0 Safari/537.36"
-                            }
-                        )
-                        with urllib.request.urlopen(req, timeout=15) as response:
-                            html = response.read().decode("utf-8")
-                            soup = BeautifulSoup(html, "html.parser")
-                            results = soup.find_all("div", class_="result")
-                            
-                            for r in results:
-                                title_el = r.find("a", class_="result__url")
-                                if title_el:
-                                    href = title_el.get("href", "")
-                                    target_url = ""
-                                    if "uddg=" in href:
-                                        parsed_href = urllib.parse.urlparse(href)
-                                        query_params = urllib.parse.parse_qs(parsed_href.query)
-                                        if "uddg" in query_params:
-                                            target_url = query_params["uddg"][0]
-                                    elif "capterra.com/p/" in href:
-                                        target_url = href
-                                        
-                                    if target_url and "capterra.com/p/" in target_url:
-                                        target_url = target_url.split("?")[0].split("#")[0]
-                                        if target_url not in product_urls:
-                                            product_urls.append(target_url)
-                    except Exception as e:
-                        print(f"Error discovering products via DuckDuckGo: {e}")
-                        continue
-
+                    # Discover Capterra product URLs via Yahoo search over urllib
+                    product_urls = self._discover_product_urls_via_yahoo(topic=topic, limit=limit)
                     print(f"Found {len(product_urls)} product URLs for topic '{topic}'")
                     
                     topic_records: List[Dict[str, Any]] = []
@@ -128,24 +89,28 @@ class CapterraScraper(BaseScraper):
                         loaded_successfully = False
                         for navigate_attempt in range(3):
                             try:
-                                page.goto(url, timeout=30000)
+                                page.goto(url, timeout=15000)
+                                title = (page.title() or "").lower()
+                                if "blocked" in title or "just a moment" in title or "attention required" in title:
+                                    print(f"Capterra Cloudflare block detected for {url}. Skipping.")
+                                    break
+
                                 # Scroll down to trigger lazy loading of reviews
                                 for _ in range(4):
                                     page.evaluate("window.scrollBy(0, 800)")
                                     page.wait_for_timeout(500)
                                     
                                 # Wait for review cards (h3 tags in shadow-elevation-2 elements) to attach to DOM
-                                # Catch timeout to handle pages with 0 reviews gracefully
                                 try:
-                                    page.wait_for_selector("div.shadow-elevation-2 h3", timeout=8000)
+                                    page.wait_for_selector("div.shadow-elevation-2 h3", timeout=5000)
                                 except Exception:
                                     pass
                                     
                                 loaded_successfully = True
                                 break
                             except Exception as e:
-                                print(f"Error loading product page {url} (attempt {navigate_attempt + 1}): {e}")
-                                page.wait_for_timeout(2000)
+                                print(f"Error loading product page {url}: {e}")
+                                break
                                 
                         if not loaded_successfully:
                             print(f"Failed to load product page {url} after 3 attempts.")
@@ -295,3 +260,50 @@ class CapterraScraper(BaseScraper):
             print(f"Playwright error during Capterra scrape: {e}")
 
         return records
+
+    def _discover_product_urls_via_yahoo(self, *, topic: str, limit: int) -> List[str]:
+        """Find public Capterra product review URLs via Yahoo search."""
+        query = f'"{topic}" capterra reviews'
+        search_url = f"https://search.yahoo.com/search?p={urllib.parse.quote(query)}"
+        print(f"Discovering Capterra product URLs via Yahoo: {search_url}")
+
+        product_urls: List[str] = []
+        try:
+            req = urllib.request.Request(
+                search_url,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/122.0.0.0 Safari/537.36"
+                    )
+                },
+            )
+            with urllib.request.urlopen(req, timeout=15) as response:
+                html = response.read().decode("utf-8", errors="ignore")
+
+            soup = BeautifulSoup(html, "html.parser")
+            links = soup.find_all("a", href=True)
+
+            for a in links:
+                href = a["href"]
+                target_url = ""
+                if "r.search.yahoo.com" in href:
+                    match = re.search(r"/RU=([^/]+)", href)
+                    if match:
+                        target_url = urllib.parse.unquote(match.group(1))
+                elif "capterra.com/p/" in href:
+                    target_url = href
+
+                if not target_url or "capterra.com/p/" not in target_url:
+                    continue
+
+                target_url = target_url.split("?")[0].split("#")[0].rstrip("/")
+                if target_url not in product_urls:
+                    product_urls.append(target_url)
+                if len(product_urls) >= limit:
+                    break
+        except Exception as e:
+            print(f"Error discovering Capterra URLs via Yahoo: {e}")
+
+        return product_urls
