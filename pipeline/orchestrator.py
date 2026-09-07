@@ -141,21 +141,24 @@ class Orchestrator:
                     scraper_inst.ignore_watermarks = ignore_watermarks
             return scraper_inst.scrape(**kwargs) or []
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(_target)
-            try:
-                records = future.result(timeout=timeout_seconds)
-                elapsed = time.time() - start_t
-                print(f"[Orchestrator]   [+] '{source_name}' finished: {len(records)} records in {elapsed:.1f}s")
-                return source_name, records, elapsed, None
-            except concurrent.futures.TimeoutError:
-                elapsed = time.time() - start_t
-                print(f"[Orchestrator]   [-] '{source_name}' TIMED OUT after {elapsed:.1f}s (skipped)")
-                return source_name, [], elapsed, f"Timed out after {timeout_seconds}s"
-            except Exception as exc:
-                elapsed = time.time() - start_t
-                print(f"[Orchestrator]   [-] '{source_name}' FAILED in {elapsed:.1f}s: {exc}")
-                return source_name, [], elapsed, str(exc)
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(_target)
+        try:
+            records = future.result(timeout=timeout_seconds)
+            elapsed = time.time() - start_t
+            print(f"[Orchestrator]   [+] '{source_name}' finished: {len(records)} records in {elapsed:.1f}s")
+            executor.shutdown(wait=False)
+            return source_name, records, elapsed, None
+        except concurrent.futures.TimeoutError:
+            elapsed = time.time() - start_t
+            print(f"[Orchestrator]   [-] '{source_name}' TIMED OUT after {elapsed:.1f}s (skipped)")
+            executor.shutdown(wait=False, cancel_futures=True)
+            return source_name, [], elapsed, f"Timed out after {timeout_seconds}s"
+        except Exception as exc:
+            elapsed = time.time() - start_t
+            print(f"[Orchestrator]   [-] '{source_name}' FAILED in {elapsed:.1f}s: {exc}")
+            executor.shutdown(wait=False)
+            return source_name, [], elapsed, str(exc)
 
     def run_pipeline(
         self,
