@@ -1,7 +1,7 @@
 """Pain-point detector for the Universal Pain-Point Mining Pipeline.
 
 Evaluates normalized records to determine whether they represent genuine
-user problems, frustrations, or workflow frictions vs. noise, announcements, or tutorials.
+user problems, frustrations, or workflow frictions vs. noise, announcements, seller ads, or tutorials.
 Supports Gemini LLM (Flash) with automatic fallback to a high-precision heuristic rule engine.
 """
 
@@ -42,6 +42,9 @@ class DetectionResult:
     confidence: float
     reasoning: str
     detected_signals: List[str] = field(default_factory=list)
+    suggested_category: Optional[str] = None
+    secondary_category: Optional[str] = None
+    is_supplier_listing: bool = False
     engine: str = "heuristic"  # "gemini" or "heuristic"
 
     def to_dict(self) -> Dict[str, Any]:
@@ -50,6 +53,9 @@ class DetectionResult:
             "confidence": round(self.confidence, 3),
             "reasoning": self.reasoning,
             "detected_signals": self.detected_signals,
+            "suggested_category": self.suggested_category,
+            "secondary_category": self.secondary_category,
+            "is_supplier_listing": self.is_supplier_listing,
             "engine": self.engine,
         }
 
@@ -67,16 +73,28 @@ class PainPointDetector:
         r"\b(clutter\s*and\s*confusion|too\s*cumbersome|overhead|bottleneck)\b",
         # Failure & bugs
         r"\b(crashing|freez(es|ing)|broken|fails\s*to|doesn't\s*work|does\s*not\s*work|buggy|regression)\b",
+        r"\b(inconsistent|incorrect(ly)?|glitch|defect|misalign(ed|ment)?|renders?\s*(incorrectly|wrong))\b",
         r"\b(workaround|hacky\s*way|duct[\s-]tape\s*solution)\b",
         # Unmet desires & missing features/integrations
         r"\b(wish\s*(there\s*was|it\s*could|there\s*were)|why\s*is\s*there\s*no|is\s*there\s*any\s*tool)\b",
         r"\b(no\s*(built[\s-]in|native|easy)\s*way|missing\s*(feature|integration|support|api))\b",
         r"\b(hard\s*to\s*(use|manage|sync|automate)|cannot\s*(find|do|connect|integrate))\b",
+        # Product problem inquiry (e.g. Quora / Reddit: "issues with Slack", "problems with...")
+        r"\b(issues?\s*with|problems?\s*with|disadvantages?\s*of|drawbacks?\s*of|downside\s*of)\b",
     ]
 
+    # Supplier / Freelance Gig Seller Patterns (Fiverr / Freelancer seller advertisements)
+    SUPPLIER_GIG_PATTERNS = [
+        r"\b(i\s*will\s*(fix|debug|create|build|develop|automate|write|scrape))\b",
+        r"\b(order\s*now|contact\s*me\s*before\s*order(ing)?|hire\s*me|my\s*gig|seller\s*level)\b",
+        r"\b(years\s*of\s*experience\s*in\s*(python|development|programming)|clean\s*code|fast\s*delivery)\b",
+        r"\b(custom\s*offer|unlimited\s*revisions|satisfaction\s*guaranteed)\b",
+    ]
+
+    # General Noise & Promotional Patterns
     NOISE_PATTERNS = [
+        r"\b(show\s*hn:|showcase|built\s*this\s*(over|to|for)|check\s*out\s*(my|our)|introducing\s*(my|our))\b",
         r"\b(release\s*v?\d+\.\d+|changelog|what's\s*new\s*in|announcing\s*the\s*release)\b",
-        r"\b(check\s*out\s*my|built\s*this\s*over\s*the\s*weekend|show\s*hn:|showcase)\b",
         r"\b(i\s*am\s*a\s*bot|automated\s*message|subreddit\s*rules)\b",
         r"\b(how\s*to\s*(install|configure|setup|use)|beginner\s*question|quick\s*question)\b",
     ]
@@ -84,7 +102,7 @@ class PainPointDetector:
     def __init__(
         self,
         api_key: Optional[str] = None,
-        model_name: str = "gemini-1.5-flash",
+        model_name: str = "gemini-2.5-flash",
     ) -> None:
         self.api_key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
         self.model_name = model_name
@@ -122,6 +140,7 @@ class PainPointDetector:
                 confidence=0.95,
                 reasoning="Content is too short or empty to describe a valid pain point.",
                 detected_signals=[],
+                suggested_category="Noise",
                 engine="heuristic",
             )
 
@@ -132,16 +151,27 @@ class PainPointDetector:
                 response = self._model.generate_content(prompt)
                 parsed = json.loads(response.text)
                 
+                is_supplier = bool(parsed.get("is_supplier_listing", False))
+                is_pain = bool(parsed.get("is_pain_point", False))
+                category = parsed.get("category", "Noise")
+
+                # Enforce rule: supplier ads or non-pain are Noise
+                if is_supplier or not is_pain:
+                    is_pain = False
+                    category = "Noise"
+
                 return DetectionResult(
-                    is_pain_point=bool(parsed.get("is_pain_point", False)),
-                    confidence=float(parsed.get("confidence", 0.8)),
+                    is_pain_point=is_pain,
+                    confidence=float(parsed.get("confidence", 0.85)),
                     reasoning=str(parsed.get("reasoning", "Evaluated by Gemini Flash.")),
                     detected_signals=list(parsed.get("detected_signals", [])),
+                    suggested_category=category,
+                    secondary_category=parsed.get("secondary_category"),
+                    is_supplier_listing=is_supplier,
                     engine="gemini",
                 )
             except Exception as e:
-                # Fall through to heuristic if API call fails/rates out
-                pass
+                print(f"[PainPointDetector] Note: Gemini execution encountered error ({e}), falling back to heuristic.")
 
         # 2. Heuristic rule engine fallback
         return self._detect_heuristic(title=title, text=text, source=source)
@@ -151,19 +181,34 @@ class PainPointDetector:
         content = f"{title}\n{text}".lower()
         signals: List[str] = []
 
-        # Check noise patterns
+        # 1. Check supplier / freelance seller pitch patterns (Fiverr / Freelancer gigs)
+        for pat in self.SUPPLIER_GIG_PATTERNS:
+            m = re.search(pat, content, re.IGNORECASE)
+            if m:
+                return DetectionResult(
+                    is_pain_point=False,
+                    confidence=0.90,
+                    reasoning=f"Identified as freelance gig seller pitch/supplier advertisement: '{m.group(0)}'.",
+                    detected_signals=[m.group(0)],
+                    suggested_category="Noise",
+                    is_supplier_listing=True,
+                    engine="heuristic",
+                )
+
+        # 2. Check general noise & promotional showcase patterns (e.g. Show HN)
         for pat in self.NOISE_PATTERNS:
             m = re.search(pat, content, re.IGNORECASE)
             if m:
                 return DetectionResult(
                     is_pain_point=False,
-                    confidence=0.85,
-                    reasoning=f"Identified as noise/promotional content matching pattern: '{m.group(0)}'.",
+                    confidence=0.88,
+                    reasoning=f"Identified as noise/promotional showcase matching pattern: '{m.group(0)}'.",
                     detected_signals=[m.group(0)],
+                    suggested_category="Noise",
                     engine="heuristic",
                 )
 
-        # Check pain patterns
+        # 3. Check pain patterns
         pain_score = 0
         for pat in self.PAIN_PATTERNS:
             matches = list(re.finditer(pat, content, re.IGNORECASE))
@@ -179,12 +224,12 @@ class PainPointDetector:
             pain_score += 1
 
         # Github issues with bug / issue / problem keywords
-        if source == "github" and any(k in content for k in ("issue", "error", "fail", "unexpected")):
+        if source == "github" and any(k in content for k in ("issue", "error", "fail", "unexpected", "reduce clutter")):
             pain_score += 1
 
         if pain_score >= 1:
             # Confidence increases with number of detected signals
-            confidence = min(0.60 + (pain_score * 0.12), 0.95)
+            confidence = min(0.65 + (pain_score * 0.10), 0.95)
             reasoning = f"Detected {len(signals)} pain signal(s) indicating friction or unmet need: {', '.join(signals[:3])}."
             return DetectionResult(
                 is_pain_point=True,
@@ -199,6 +244,7 @@ class PainPointDetector:
             confidence=0.70,
             reasoning="No significant friction or pain markers detected in the content.",
             detected_signals=[],
+            suggested_category="Noise",
             engine="heuristic",
         )
 
