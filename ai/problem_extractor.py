@@ -34,6 +34,7 @@ from ai.prompts.extraction_scoring_prompt import (
     format_extraction_scoring_prompt,
 )
 from ai.rate_limiter import get_rate_limiter
+from ai.semantic_model import SemanticEngine
 
 
 @dataclass
@@ -73,9 +74,13 @@ class ProblemExtractor:
         api_key: Optional[str] = None,
         model_name: Optional[str] = None,
     ) -> None:
-        self.api_key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-        self.model_name = model_name or os.getenv("GEMINI_MODEL", "gemini-flash-latest")
-        self.client_available = False
+        if api_key == "disabled":
+            self.api_key = None
+            self.client_available = False
+        else:
+            self.api_key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+            self.client_available = False
+        self.model_name = model_name or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
         self._model = None
         self._rate_limiter = get_rate_limiter()
 
@@ -116,8 +121,15 @@ class ProblemExtractor:
         source = (record.get("source") or "").strip()
         detected_signals = getattr(detection, "detected_signals", []) if detection else []
 
-        # 2. Try Gemini LLM extraction if client available
-        if self.client_available and self._model:
+        # 2. Try Gemini LLM extraction if circuit is healthy and client available
+        bypass_gemini = (
+            self._rate_limiter.should_bypass_gemini()
+            or self.api_key == "disabled"
+            or not self.client_available
+            or not self._model
+        )
+
+        if not bypass_gemini:
             result = self._extract_gemini(
                 title=title,
                 text=text,
@@ -128,7 +140,7 @@ class ProblemExtractor:
             if result is not None:
                 return result
 
-        # 3. Fallback to Heuristic Zero-Key Extraction Engine
+        # 3. Fallback to Hybrid Semantic + Heuristic Extraction Engine (100% offline)
         return self._extract_heuristic(
             title=title,
             text=text,
@@ -164,8 +176,7 @@ class ProblemExtractor:
                     "frequency": 0,
                     "technical_feasibility": 0,
                 },
-                "reasoning": "Non-pain record classified as Noise. Scoring bypassed.",
-                "engine": extraction.engine,
+                "reasoning": "Filtered out as Noise.",
             }
             return extraction, scoring_dict
 
@@ -174,50 +185,32 @@ class ProblemExtractor:
         source = (record.get("source") or "").strip()
         detected_signals = getattr(detection, "detected_signals", []) if detection else []
 
-        if self.client_available and self._model:
-            max_retries = 2
-            for attempt in range(max_retries):
-                try:
-                    # Enforce rate limiter delay (15 RPM compliance)
-                    self._rate_limiter.wait()
+        # Check circuit breaker before calling Gemini
+        bypass_gemini = (
+            self._rate_limiter.should_bypass_gemini()
+            or self.api_key == "disabled"
+            or not self.client_available
+            or not self._model
+        )
 
-                    prompt = format_extraction_scoring_prompt(
-                        title=title,
-                        text=text,
-                        category=category,
-                        source=source,
-                        detected_signals=detected_signals,
-                    )
-                    response = self._model.generate_content(prompt)
-                    parsed = json.loads(response.text)
+        if not bypass_gemini:
+            result = self._extract_gemini(
+                title=title,
+                text=text,
+                category=category,
+                source=source,
+                detected_signals=detected_signals,
+            )
+            if result is not None and result.raw_response:
+                return result, result.raw_response
 
-                    extraction = ProblemExtractionResult(
-                        problem_statement=parsed.get("problem_statement"),
-                        evidence=parsed.get("evidence"),
-                        confidence=0.92,
-                        engine="gemini",
-                        raw_response=parsed,
-                    )
-                    scoring_dict = {
-                        "pain_score": int(parsed.get("pain_score", 50)),
-                        "automation_potential": int(parsed.get("automation_potential", 50)),
-                        "opportunity_score": int(parsed.get("opportunity_score", 50)),
-                        "score_breakdown": parsed.get("score_breakdown", {}),
-                        "reasoning": str(parsed.get("reasoning", "Evaluated by Gemini Flash.")),
-                        "engine": "gemini",
-                    }
-                    return extraction, scoring_dict
-
-                except Exception as e:
-                    err_str = str(e).lower()
-                    if "429" in err_str or "resourceexhausted" in err_str:
-                        self._rate_limiter.handle_429_backoff(attempt)
-                        continue
-                    print(f"[ProblemExtractor] Gemini execution error ({e}), falling back to heuristic.")
-                    break
-
-        # Fallback to heuristic
-        extraction = self._extract_heuristic(title, text, category, detected_signals)
+        # Fallback extraction
+        extraction = self._extract_heuristic(
+            title=title,
+            text=text,
+            category=category,
+            detected_signals=detected_signals,
+        )
         return extraction, {}
 
     def _extract_gemini(
@@ -231,6 +224,9 @@ class ProblemExtractor:
         """Execute extraction via Gemini Flash LLM."""
         max_retries = 2
         for attempt in range(max_retries):
+            if self._rate_limiter.should_bypass_gemini():
+                break
+
             try:
                 self._rate_limiter.wait()
                 prompt = format_extraction_scoring_prompt(
@@ -255,10 +251,10 @@ class ProblemExtractor:
                         raw_response=parsed,
                     )
             except Exception as e:
-                err_str = str(e).lower()
-                if "429" in err_str or "resourceexhausted" in err_str:
-                    self._rate_limiter.handle_429_backoff(attempt)
-                    continue
+                err_str = str(e)
+                self._rate_limiter.handle_429_backoff(attempt, error_message=err_str)
+                if self._rate_limiter.is_circuit_broken():
+                    break
                 print(f"[ProblemExtractor] Gemini call error: {e}")
                 break
         return None
@@ -270,62 +266,76 @@ class ProblemExtractor:
         category: str,
         detected_signals: List[str],
     ) -> ProblemExtractionResult:
-        """Rule-based heuristic extraction combining sentence ranking and verbatim excerpting."""
+        """Hybrid offline problem extractor using local SentenceTransformers ranking."""
         full_content = f"{title}. {text}".strip()
-        # Split into individual sentences
+        # Split into individual clean candidate sentences
+        raw_sentences = re.split(r"(?<=[.!?\n])\s+", full_content)
         sentences = [
             s.strip()
-            for s in re.split(r"(?<=[.!?\n])\s+", full_content)
+            for s in raw_sentences
             if len(s.strip()) > 15
+            and not s.strip().startswith("```")
+            and not s.strip().startswith("http")
+            and not s.strip().startswith("|")
         ]
 
         if not sentences:
+            clean_title = re.sub(r"^(issue\s*#?\d+:?\s*|bug:?\s*|feat(ure)?:?\s*)", "", title, flags=re.IGNORECASE).strip()
             return ProblemExtractionResult(
-                problem_statement=title if title else "Unspecified workflow or software friction.",
-                evidence=title if title else "No text provided.",
+                problem_statement=clean_title if clean_title else "Unspecified software or workflow friction.",
+                evidence=clean_title if clean_title else "No text provided.",
                 confidence=0.60,
                 engine="heuristic",
             )
 
-        # 1. Rank sentences based on problem indicator density
+        # 1. Rank candidate sentences using local SentenceTransformers Semantic Engine
+        semantic_engine = SemanticEngine.get_instance()
         best_sentence = sentences[0]
-        max_score = -1
+        engine_name = "heuristic"
 
-        for sent in sentences:
-            score = 0
-            # Higher score for sentences matching friction keywords
-            for pat in self.PROBLEM_INDICATORS:
-                if re.search(pat, sent, re.IGNORECASE):
-                    score += 2
-            # Higher score for sentences containing Phase 1 detected signals
-            for sig in detected_signals:
-                if sig.lower() in sent.lower():
-                    score += 3
-            # Penalize sentences that look like code blocks, URLs, or markdown tables
-            if "```" in sent or "http" in sent or "|" in sent:
-                score -= 3
-
-            if score > max_score:
-                max_score = score
-                best_sentence = sent
-
-        # 2. Formulate Problem Statement
-        clean_title = re.sub(r"^(issue\s*#?\d+:?\s*|bug:?\s*|feat(ure)?:?\s*)", "", title, flags=re.IGNORECASE).strip()
-        if len(clean_title) >= 30 and (max_score <= 0 or clean_title.lower() in best_sentence.lower()):
-            problem_statement = f"{clean_title.rstrip('.')}. Users encounter issues during workflow execution."
+        if semantic_engine.available:
+            ranked_sentences = semantic_engine.rank_sentences_by_relevance(
+                sentences,
+                target_category=category,
+            )
+            if ranked_sentences:
+                best_sentence = ranked_sentences[0][0]
+                engine_name = "semantic"
         else:
-            clean_best = best_sentence.rstrip(".")
-            if clean_title and clean_title.lower() not in clean_best.lower():
-                problem_statement = f"{clean_title}: {clean_best}."
-            else:
+            # Fallback regex ranking
+            max_score = -1
+            for sent in sentences:
+                score = 0
+                for pat in self.PROBLEM_INDICATORS:
+                    if re.search(pat, sent, re.IGNORECASE):
+                        score += 2
+                for sig in detected_signals:
+                    if sig.lower() in sent.lower():
+                        score += 3
+                if score > max_score:
+                    max_score = score
+                    best_sentence = sent
+
+        # 2. Formulate authentic, crisp Problem Statement (no canned template strings)
+        clean_title = re.sub(r"^(issue\s*#?\d+:?\s*|bug:?\s*|feat(ure)?:?\s*)", "", title, flags=re.IGNORECASE).strip()
+        clean_best = best_sentence.rstrip(".")
+
+        if clean_title and len(clean_title) >= 20:
+            if clean_title.lower() in clean_best.lower():
                 problem_statement = f"{clean_best}."
+            elif clean_best.lower() in clean_title.lower():
+                problem_statement = f"{clean_title}."
+            else:
+                problem_statement = f"{clean_title}: {clean_best}."
+        else:
+            problem_statement = f"{clean_best}."
 
         # Ensure problem statement does not exceed 250 characters
         if len(problem_statement) > 250:
             problem_statement = problem_statement[:247] + "..."
 
         # 3. Formulate Evidence
-        # Evidence must be a verbatim excerpt containing either a detected signal or the best problem sentence
+        # Evidence must be a verbatim excerpt containing either a detected signal or the top grievance sentence
         evidence_candidate = best_sentence
         for sent in sentences:
             for sig in detected_signals:
@@ -333,13 +343,12 @@ class ProblemExtractor:
                     evidence_candidate = sent
                     break
 
-        # Trim evidence to reasonable quote length (max 220 chars) while maintaining verbatim text
         if len(evidence_candidate) > 220:
             evidence_candidate = evidence_candidate[:217] + "..."
 
         return ProblemExtractionResult(
             problem_statement=problem_statement,
             evidence=evidence_candidate,
-            confidence=0.80,
-            engine="heuristic",
+            confidence=0.85 if engine_name == "semantic" else 0.75,
+            engine=engine_name,
         )

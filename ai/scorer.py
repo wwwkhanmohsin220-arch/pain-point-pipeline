@@ -97,9 +97,13 @@ class OpportunityScorer:
         api_key: Optional[str] = None,
         model_name: Optional[str] = None,
     ) -> None:
-        self.api_key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-        self.model_name = model_name or os.getenv("GEMINI_MODEL", "gemini-flash-latest")
-        self.client_available = False
+        if api_key == "disabled":
+            self.api_key = None
+            self.client_available = False
+        else:
+            self.api_key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+            self.client_available = False
+        self.model_name = model_name or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
         self._model = None
         self._rate_limiter = get_rate_limiter()
 
@@ -164,8 +168,15 @@ class OpportunityScorer:
         source = (record.get("source") or "").strip()
         detected_signals = getattr(detection_result, "detected_signals", []) if detection_result else []
 
-        # 3. Standalone Gemini API scoring if client is available
-        if self.client_available and self._model:
+        # 3. Standalone Gemini API scoring if client is available and circuit is healthy
+        bypass_gemini = (
+            self._rate_limiter.should_bypass_gemini()
+            or self.api_key == "disabled"
+            or not self.client_available
+            or not self._model
+        )
+
+        if not bypass_gemini:
             gemini_result = self._score_gemini(
                 title=title,
                 text=text,
@@ -196,6 +207,9 @@ class OpportunityScorer:
         """Execute standalone scoring call via Gemini Flash with rate limiting."""
         max_retries = 2
         for attempt in range(max_retries):
+            if self._rate_limiter.should_bypass_gemini():
+                break
+
             try:
                 self._rate_limiter.wait()
                 prompt = format_extraction_scoring_prompt(
@@ -217,13 +231,14 @@ class OpportunityScorer:
                     engine="gemini",
                 )
             except Exception as e:
-                err_str = str(e).lower()
-                if "429" in err_str or "resourceexhausted" in err_str:
-                    self._rate_limiter.handle_429_backoff(attempt)
-                    continue
+                err_str = str(e)
+                self._rate_limiter.handle_429_backoff(attempt, error_message=err_str)
+                if self._rate_limiter.is_circuit_broken():
+                    break
                 print(f"[OpportunityScorer] Gemini call error: {e}")
                 break
         return None
+
 
     def _score_heuristic(
         self,

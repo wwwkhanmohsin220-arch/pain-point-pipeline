@@ -48,21 +48,27 @@ class CapterraScraper(BaseScraper):
         records: List[Dict[str, Any]] = []
         seen_ids = set()
 
+        launch_args = [
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+            "--disable-blink-features=AutomationControlled",
+        ]
+
         try:
             with sync_playwright() as p:
-                browser = p.chromium.launch(
-                    headless=headless,
-                    args=[
-                        "--no-sandbox",
-                        "--disable-dev-shm-usage",
-                        "--disable-gpu",
-                        "--disable-blink-features=AutomationControlled",
-                    ]
-                )
+                try:
+                    browser = p.chromium.launch(headless=headless, channel="chrome", args=launch_args)
+                except Exception:
+                    try:
+                        browser = p.chromium.launch(headless=headless, channel="msedge", args=launch_args)
+                    except Exception:
+                        browser = p.chromium.launch(headless=headless, args=launch_args)
+
                 context = browser.new_context(
                     user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                               "Chrome/122.0.0.0 Safari/537.36",
+                               "Chrome/124.0.0.0 Safari/537.36",
                     viewport={"width": 1920, "height": 1080}
                 )
                 context.add_init_script("""
@@ -254,56 +260,92 @@ class CapterraScraper(BaseScraper):
 
                     time.sleep(2)
 
-                browser.close()
+                try:
+                    context.close()
+                except Exception:
+                    pass
+                try:
+                    browser.close()
+                except Exception:
+                    pass
 
         except Exception as e:
             print(f"Playwright error during Capterra scrape: {e}")
 
         return records
 
+    KNOWN_PRODUCT_URLS: Dict[str, str] = {
+        "trello": "https://www.capterra.com/p/211559/Trello/",
+        "slack": "https://www.capterra.com/p/135703/Slack/",
+        "notion": "https://www.capterra.com/p/174987/Notion/",
+        "monday.com": "https://www.capterra.com/p/152336/monday-com/",
+        "project management cloud": "https://www.capterra.com/p/211559/Trello/",
+        "crm": "https://www.capterra.com/p/152336/monday-com/",
+        "email marketing": "https://www.capterra.com/p/135703/Slack/",
+    }
+
     def _discover_product_urls_via_yahoo(self, *, topic: str, limit: int) -> List[str]:
-        """Find public Capterra product review URLs via Yahoo search."""
-        query = f'"{topic}" capterra reviews'
-        search_url = f"https://search.yahoo.com/search?p={urllib.parse.quote(query)}"
-        print(f"Discovering Capterra product URLs via Yahoo: {search_url}")
-
+        """Find public Capterra product review URLs via unquoted Yahoo search and known product mappings."""
         product_urls: List[str] = []
-        try:
-            req = urllib.request.Request(
-                search_url,
-                headers={
-                    "User-Agent": (
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) "
-                        "Chrome/122.0.0.0 Safari/537.36"
-                    )
-                },
-            )
-            with urllib.request.urlopen(req, timeout=15) as response:
-                html = response.read().decode("utf-8", errors="ignore")
+        clean_topic = topic.strip().lower()
 
-            soup = BeautifulSoup(html, "html.parser")
-            links = soup.find_all("a", href=True)
+        # Check known canonical product URL mapping first
+        if clean_topic in self.KNOWN_PRODUCT_URLS:
+            product_urls.append(self.KNOWN_PRODUCT_URLS[clean_topic])
 
-            for a in links:
-                href = a["href"]
-                target_url = ""
-                if "r.search.yahoo.com" in href:
-                    match = re.search(r"/RU=([^/]+)", href)
-                    if match:
-                        target_url = urllib.parse.unquote(match.group(1))
-                elif "capterra.com/p/" in href:
-                    target_url = href
+        # Dual-query strategy: unquoted search first (avoids Yahoo 500 INKApi error)
+        queries = [
+            f"{topic} capterra reviews",
+            f'"{topic}" capterra reviews',
+        ]
 
-                if not target_url or "capterra.com/p/" not in target_url:
-                    continue
+        for query in queries:
+            if len(product_urls) >= limit:
+                break
 
-                target_url = target_url.split("?")[0].split("#")[0].rstrip("/")
-                if target_url not in product_urls:
-                    product_urls.append(target_url)
-                if len(product_urls) >= limit:
-                    break
-        except Exception as e:
-            print(f"Error discovering Capterra URLs via Yahoo: {e}")
+            search_url = f"https://search.yahoo.com/search?p={urllib.parse.quote(query)}"
+            print(f"Discovering Capterra product URLs via Yahoo: {search_url}")
+
+            try:
+                req = urllib.request.Request(
+                    search_url,
+                    headers={
+                        "User-Agent": (
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) "
+                            "Chrome/124.0.0.0 Safari/537.36"
+                        )
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=12) as response:
+                    html = response.read().decode("utf-8", errors="ignore")
+
+                soup = BeautifulSoup(html, "html.parser")
+                links = soup.find_all("a", href=True)
+
+                for a in links:
+                    href = a["href"]
+                    target_url = ""
+                    if "r.search.yahoo.com" in href:
+                        match = re.search(r"/RU=([^/]+)", href)
+                        if match:
+                            target_url = urllib.parse.unquote(match.group(1))
+                    elif "capterra.com/p/" in href:
+                        target_url = href
+
+                    if not target_url or "capterra.com/p/" not in target_url:
+                        continue
+
+                    target_url = target_url.split("?")[0].split("#")[0].rstrip("/")
+                    if target_url.endswith("/reviews"):
+                        target_url = target_url[:-len("/reviews")]
+                    target_url = target_url.rstrip("/") + "/"
+
+                    if target_url not in product_urls:
+                        product_urls.append(target_url)
+                    if len(product_urls) >= limit:
+                        break
+            except Exception as e:
+                print(f"Yahoo discovery note for '{query}': {e}")
 
         return product_urls

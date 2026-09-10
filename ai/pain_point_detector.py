@@ -33,6 +33,8 @@ from ai.prompts.detection_classifier_prompt import (
     DetectionClassificationOutput,
     format_detection_prompt,
 )
+from ai.rate_limiter import get_rate_limiter
+from ai.semantic_model import SemanticEngine
 
 
 @dataclass
@@ -76,12 +78,15 @@ class PainPointDetector:
         r"\b(inconsistent|incorrect(ly)?|glitch|defect|misalign(ed|ment)?|renders?\s*(incorrectly|wrong))\b",
         r"\b(workaround|hacky\s*way|duct[\s-]tape\s*solution)\b",
         # Unmet desires & missing features/integrations
-        r"\b(wish\s*(there\s*was|it\s*could|there\s*were)|why\s*is\s*there\s*no|is\s*there\s*any\s*tool)\b",
+        r"\b(wish\s*(there\s*was|it\s*could|there\s*were)|why\s*is\s*there\s*no|is\s*there\s*any\s*(software|tool|app|solution|way))\b",
         r"\b(no\s*(built[\s-]in|native|easy)\s*way|missing\s*(feature|integration|support|api))\b",
-        r"\b(hard\s*to\s*(use|manage|sync|automate)|cannot\s*(find|do|connect|integrate))\b",
+        r"\b(hard\s*to\s*(use|manage|sync|automate)|cannot\s*(find|do|connect|integrate|sync|export))\b",
+        r"\b(no\s*(tool|software|app|solution|webhook|connector)\s*(exists|available))\b",
+        r"\b(market\s*gap|unmet\s*need|desperately\s*need)\b",
         # Product problem inquiry (e.g. Quora / Reddit: "issues with Slack", "problems with...")
         r"\b(issues?\s*with|problems?\s*with|disadvantages?\s*of|drawbacks?\s*of|downside\s*of)\b",
     ]
+
 
     # Supplier / Freelance Gig Seller Patterns (Fiverr / Freelancer seller advertisements)
     SUPPLIER_GIG_PATTERNS = [
@@ -105,7 +110,7 @@ class PainPointDetector:
         model_name: Optional[str] = None,
     ) -> None:
         self.api_key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-        self.model_name = model_name or os.getenv("GEMINI_MODEL", "gemini-flash-latest")
+        self.model_name = model_name or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
         self.client_available = False
         self._model = None
 
@@ -144,9 +149,18 @@ class PainPointDetector:
                 engine="heuristic",
             )
 
-        # 1. Attempt LLM detection if available
-        if self.client_available and self._model:
+        # 1. Attempt LLM detection if circuit is healthy and client available
+        rate_limiter = get_rate_limiter()
+        bypass_gemini = (
+            rate_limiter.should_bypass_gemini()
+            or self.api_key == "disabled"
+            or not self.client_available
+            or not self._model
+        )
+
+        if not bypass_gemini:
             try:
+                rate_limiter.wait()
                 prompt = format_detection_prompt(title=title, text=text, source=source)
                 response = self._model.generate_content(prompt)
                 parsed = json.loads(response.text)
@@ -171,23 +185,26 @@ class PainPointDetector:
                     engine="gemini",
                 )
             except Exception as e:
-                print(f"[PainPointDetector] Note: Gemini execution encountered error ({e}), falling back to heuristic.")
+                err_str = str(e)
+                rate_limiter.handle_429_backoff(attempt=0, error_message=err_str)
+                print(f"[PainPointDetector] Note: Gemini execution encountered error ({e}), falling back to hybrid semantic engine.")
 
-        # 2. Heuristic rule engine fallback
+        # 2. Hybrid Semantic + Heuristic rule engine fallback (100% offline)
         return self._detect_heuristic(title=title, text=text, source=source)
 
     def _detect_heuristic(self, title: str, text: str, source: str) -> DetectionResult:
-        """Rule-based heuristic detector combining regex signals and sentiment scoring."""
-        content = f"{title}\n{text}".lower()
+        """Hybrid offline detector combining negation-aware regex with local SentenceTransformers embeddings."""
+        content = f"{title}\n{text}".strip()
+        content_lower = content.lower()
         signals: List[str] = []
 
         # 1. Check supplier / freelance seller pitch patterns (Fiverr / Freelancer gigs)
         for pat in self.SUPPLIER_GIG_PATTERNS:
-            m = re.search(pat, content, re.IGNORECASE)
+            m = re.search(pat, content_lower, re.IGNORECASE)
             if m:
                 return DetectionResult(
                     is_pain_point=False,
-                    confidence=0.90,
+                    confidence=0.92,
                     reasoning=f"Identified as freelance gig seller pitch/supplier advertisement: '{m.group(0)}'.",
                     detected_signals=[m.group(0)],
                     suggested_category="Noise",
@@ -197,56 +214,99 @@ class PainPointDetector:
 
         # 2. Check general noise & promotional showcase patterns (e.g. Show HN)
         for pat in self.NOISE_PATTERNS:
-            m = re.search(pat, content, re.IGNORECASE)
+            m = re.search(pat, content_lower, re.IGNORECASE)
             if m:
                 return DetectionResult(
                     is_pain_point=False,
-                    confidence=0.88,
+                    confidence=0.90,
                     reasoning=f"Identified as noise/promotional showcase matching pattern: '{m.group(0)}'.",
                     detected_signals=[m.group(0)],
                     suggested_category="Noise",
                     engine="heuristic",
                 )
 
-        # 3. Check pain patterns
+        # 3. Negation-Aware Pattern Matching
+        # Helper: check if a matched keyword is preceded by negation in a 45-char window
+        def is_negated(match_start: int) -> bool:
+            window_start = max(0, match_start - 45)
+            preceding = content_lower[window_start:match_start]
+            # Match direct negation or distributed negation ("no bugs or ", "not broken and ")
+            neg_pattern = r"\b(no|not|never|neither|without|didn't|doesn't|wasn't|isn't|aren't|fixed|resolved)\b(\s+[^.\n]{0,35}\b(or|nor|and))?\s+(any\s+|a\s+|major\s+|real\s+)?$"
+            return bool(re.search(neg_pattern, preceding))
+
         pain_score = 0
         for pat in self.PAIN_PATTERNS:
-            matches = list(re.finditer(pat, content, re.IGNORECASE))
-            if matches:
-                pain_score += len(matches)
-                for match in matches[:2]:  # capture up to 2 per pattern
-                    matched_str = match.group(0).strip()
-                    if matched_str not in signals:
-                        signals.append(matched_str)
+            for match in re.finditer(pat, content_lower, re.IGNORECASE):
+                # If preceded by negation (e.g. "no issues with", "not broken"), skip it!
+                if is_negated(match.start()):
+                    continue
 
-        # Domain boost: Capterra / G2 review sources inherently contain evaluation signal
+                pain_score += 1
+                matched_str = match.group(0).strip()
+                if matched_str not in signals and len(signals) < 5:
+                    signals.append(matched_str)
+
+        # 4. Local SentenceTransformers Semantic Engine Analysis
+        semantic_engine = SemanticEngine.get_instance()
+        pain_sim = 0.5
+        semantic_cat = None
+        if semantic_engine.available:
+            pain_sim = semantic_engine.compute_pain_similarity(content)
+            semantic_cat = semantic_engine.classify_semantic(content)
+
+        # If semantic model identifies strong alignment with an opportunity category, boost pain score
+        if semantic_cat and semantic_cat.get("top_category") and semantic_cat["top_category"] != "Noise":
+            top_cat_score = semantic_cat["scores"].get(semantic_cat["top_category"], 0.0)
+            if top_cat_score >= 0.35:
+                pain_score += 2
+
+        # Boost from semantic similarity if user pain is strongly felt
+        if pain_sim >= 0.55:
+            pain_score += 2
+        elif pain_sim <= 0.40 and len(signals) == 0:
+            # Clear neutral/satisfaction/negated tone with no un-negated signals
+            pain_score = 0
+
+        # Domain boost: review platforms inherently contain evaluation signal
         if source in ("capterra", "g2", "appsumo") and pain_score > 0:
             pain_score += 1
 
-        # Github issues with bug / issue / problem keywords
-        if source == "github" and any(k in content for k in ("issue", "error", "fail", "unexpected", "reduce clutter")):
+        # Github issues with problem keywords
+        if source == "github" and any(k in content_lower for k in ("issue", "error", "fail", "unexpected", "reduce clutter")):
             pain_score += 1
 
+        engine_name = "semantic" if (semantic_engine and semantic_engine.available) else "heuristic"
+
+        # Determine suggested category
+        suggested_category = "Feature Request"
+        if semantic_cat and semantic_cat.get("top_category") and semantic_cat["top_category"] != "Noise":
+            suggested_category = semantic_cat["top_category"]
+
         if pain_score >= 1:
-            # Confidence increases with number of detected signals
-            confidence = min(0.65 + (pain_score * 0.10), 0.95)
-            reasoning = f"Detected {len(signals)} pain signal(s) indicating friction or unmet need: {', '.join(signals[:3])}."
+            confidence = min(0.70 + (pain_score * 0.05) + (pain_sim * 0.15), 0.95)
+            reason = (
+                f"Detected genuine user friction via semantic analysis ({pain_sim:.2f}) and pattern signals"
+                + (f": {', '.join(signals[:3])}." if signals else ".")
+            )
             return DetectionResult(
                 is_pain_point=True,
-                confidence=confidence,
-                reasoning=reasoning,
+                confidence=round(confidence, 3),
+                reasoning=reason,
                 detected_signals=signals,
-                engine="heuristic",
+                suggested_category=suggested_category,
+                engine=engine_name,
             )
 
         return DetectionResult(
             is_pain_point=False,
-            confidence=0.70,
+            confidence=0.85,
             reasoning="No significant friction or pain markers detected in the content.",
             detected_signals=[],
             suggested_category="Noise",
-            engine="heuristic",
+            engine=engine_name,
         )
+
+
 
     def detect_batch(self, records: List[Dict[str, Any]]) -> List[DetectionResult]:
         """Detect pain points across a batch of records."""

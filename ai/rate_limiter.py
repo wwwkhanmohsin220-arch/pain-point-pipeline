@@ -35,12 +35,40 @@ class GeminiRateLimiter:
 
         self._last_call_time = 0.0
         self._lock = threading.Lock()
+        self._circuit_broken = False
+        self._circuit_reason = ""
+
+    def trip_circuit_breaker(self, reason: str = "Daily quota exhausted") -> None:
+        """Trip the session circuit breaker to immediately bypass all subsequent Gemini calls."""
+        with self._lock:
+            if not self._circuit_broken:
+                self._circuit_broken = True
+                self._circuit_reason = reason
+                print(f"[GeminiRateLimiter] CIRCUIT BREAKER TRIPPED: {reason}. Switching pipeline to offline Semantic Engine.")
+
+    def is_circuit_broken(self) -> bool:
+        """Check if the session circuit breaker has been tripped."""
+        with self._lock:
+            return self._circuit_broken
+
+    def reset_circuit_breaker(self) -> None:
+        """Reset the circuit breaker."""
+        with self._lock:
+            self._circuit_broken = False
+            self._circuit_reason = ""
+
+    def should_bypass_gemini(self) -> bool:
+        """Returns True if Gemini should be bypassed due to tripped circuit or disabled API."""
+        return self.is_circuit_broken()
 
     def wait(self, custom_interval: Optional[float] = None) -> float:
         """Ensure at least min_interval seconds have elapsed since the last API invocation.
         
         Returns the duration slept (in seconds).
         """
+        if self.is_circuit_broken():
+            return 0.0
+
         interval = self.min_interval if custom_interval is None else custom_interval
         if interval <= 0:
             return 0.0
@@ -55,8 +83,19 @@ class GeminiRateLimiter:
             self._last_call_time = time.time()
             return sleep_duration
 
-    def handle_429_backoff(self, attempt: int, base_delay: float = 8.0) -> float:
-        """Sleep with exponential backoff when HTTP 429 ResourceExhausted is encountered."""
+    def handle_429_backoff(self, attempt: int, base_delay: float = 8.0, error_message: str = "") -> float:
+        """Sleep with exponential backoff when HTTP 429 ResourceExhausted is encountered.
+        
+        If error indicates daily quota exhaustion, trip the circuit breaker immediately.
+        """
+        err_lower = error_message.lower()
+        if any(term in err_lower for term in ("limit: 20", "generaterequestsperday", "perday", "quotaexceeded", "daily limit")):
+            self.trip_circuit_breaker("Daily Free Tier Quota Exhausted (limit: 20 per day)")
+            return 0.0
+
+        if self.is_circuit_broken():
+            return 0.0
+
         backoff = min(base_delay * (2 ** attempt), 60.0)
         print(
             f"[GeminiRateLimiter] Rate limit exceeded (429). "
@@ -66,6 +105,7 @@ class GeminiRateLimiter:
         with self._lock:
             self._last_call_time = time.time()
         return backoff
+
 
 
 # Global singleton instance shared across all AI modules

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gzip
+import html
 import json
 import os
 import re
@@ -36,6 +38,86 @@ class StackOverflowScraper(BaseScraper):
 
         return self.scrape_topics(topics=topics, limit=limit, headless=headless)
 
+    def _fetch_from_stackexchange_api(
+        self,
+        *,
+        topic: str,
+        limit: int = 5,
+        watermark: Optional[str] = None,
+        seen_ids: set,
+    ) -> List[Dict[str, Any]]:
+        """Fetch question records directly from the official Stack Exchange API."""
+        query = urllib.parse.quote(topic)
+        api_url = (
+            f"https://api.stackexchange.com/2.3/search/advanced?"
+            f"order=desc&sort=activity&q={query}&site=stackoverflow&filter=withbody&pagesize={limit}"
+        )
+        print(f"Querying Stack Exchange API for topic '{topic}': {api_url}")
+        records: List[Dict[str, Any]] = []
+        try:
+            req = urllib.request.Request(
+                api_url,
+                headers={
+                    "User-Agent": "pain-point-pipeline/1.0",
+                    "Accept-Encoding": "gzip",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=15) as response:
+                content = response.read()
+                try:
+                    raw_text = gzip.decompress(content).decode("utf-8")
+                except Exception:
+                    raw_text = content.decode("utf-8", errors="ignore")
+
+                payload = json.loads(raw_text)
+                items = payload.get("items", [])
+
+                for item in items:
+                    q_id = f"so_{item.get('question_id')}"
+                    if q_id in seen_ids:
+                        continue
+
+                    act_date = item.get("last_activity_date") or item.get("creation_date")
+                    pub_iso = (
+                        datetime.fromtimestamp(act_date, tz=timezone.utc).isoformat()
+                        if act_date
+                        else None
+                    )
+
+                    if watermark and pub_iso and pub_iso <= watermark:
+                        continue
+
+                    title = html.unescape(item.get("title", ""))
+                    body_html = item.get("body", "")
+                    body_text = BeautifulSoup(body_html, "html.parser").get_text(separator=" ").strip()
+
+                    if len(body_text) < 20:
+                        continue
+
+                    seen_ids.add(q_id)
+                    rec = self.build_record(
+                        source_id=q_id,
+                        source_url=item.get("link", f"https://stackoverflow.com/questions/{item.get('question_id')}"),
+                        author=item.get("owner", {}).get("display_name", "SO User"),
+                        title=title,
+                        text=body_text,
+                        normalized_text=f"{title}\n\n{body_text}",
+                        published_at=pub_iso,
+                        metadata={
+                            "topic": topic,
+                            "score": item.get("score", 0),
+                            "tags": item.get("tags", []),
+                            "is_answered": item.get("is_answered", False),
+                            "answer_count": item.get("answer_count", 0),
+                            "view_count": item.get("view_count", 0),
+                        },
+                    )
+                    records.append(normalize_record(rec))
+        except Exception as e:
+            print(f"Error querying Stack Exchange API for topic '{topic}': {e}")
+
+        return records
+
     def scrape_topics(
         self,
         *,
@@ -46,6 +128,30 @@ class StackOverflowScraper(BaseScraper):
         """Query StackOverflow search for each topic, retrieve and parse question threads."""
         records: List[Dict[str, Any]] = []
         seen_ids = set()
+        unresolved_topics = []
+
+        # 1. Primary Engine: Official Stack Exchange REST API (blazing fast, clean JSON, no bot blocking)
+        for topic in topics:
+            watermark_key = f"stackoverflow:{topic}"
+            watermark = self._load_watermark(watermark_key)
+            api_records = self._fetch_from_stackexchange_api(
+                topic=topic,
+                limit=limit,
+                watermark=watermark,
+                seen_ids=seen_ids,
+            )
+            if api_records:
+                print(f"Found {len(api_records)} records for topic '{topic}' via Stack Exchange API")
+                self._update_watermark_from_records(watermark_key, api_records)
+                records.extend(api_records)
+            else:
+                unresolved_topics.append(topic)
+
+        # If all topics were resolved via the official API, return immediately
+        if not unresolved_topics:
+            return records
+
+        print(f"Falling back to Playwright browser for {len(unresolved_topics)} remaining topics...")
 
         try:
             with sync_playwright() as p:
@@ -74,7 +180,7 @@ class StackOverflowScraper(BaseScraper):
                 """)
                 page = context.new_page()
 
-                for topic in topics:
+                for topic in unresolved_topics:
                     watermark_key = f"stackoverflow:{topic}"
                     watermark = self._load_watermark(watermark_key)
 
@@ -140,7 +246,14 @@ class StackOverflowScraper(BaseScraper):
 
                     time.sleep(2)
 
-                browser.close()
+                try:
+                    context.close()
+                except Exception:
+                    pass
+                try:
+                    browser.close()
+                except Exception:
+                    pass
 
         except Exception as e:
             print(f"Playwright error during StackOverflow scrape: {e}")

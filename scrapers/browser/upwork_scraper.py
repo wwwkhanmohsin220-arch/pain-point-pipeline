@@ -47,22 +47,25 @@ class UpworkScraper(BaseScraper):
         records: List[Dict[str, Any]] = []
         seen_ids = set()
 
-        base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        profile_dir = os.path.join(base_dir, "scratch", "upwork_profile")
-
         try:
             with sync_playwright() as p:
-                print(f"Launching Upwork scraper with persistent profile: {profile_dir}")
-                context = p.chromium.launch_persistent_context(
-                    user_data_dir=profile_dir,
+                browser = p.chromium.launch(
                     headless=headless,
-                    viewport={"width": 1920, "height": 1080},
                     args=[
                         "--no-sandbox",
+                        "--disable-setuid-sandbox",
                         "--disable-dev-shm-usage",
                         "--disable-gpu",
+                        "--disable-software-rasterizer",
+                        "--disable-extensions",
                         "--disable-blink-features=AutomationControlled",
                     ]
+                )
+                context = browser.new_context(
+                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                               "AppleWebKit/537.36 (KHTML, like Gecko) "
+                               "Chrome/122.0.0.0 Safari/537.36",
+                    viewport={"width": 1920, "height": 1080}
                 )
                 
                 # Add stealth injections to mask headless webdriver flags
@@ -78,7 +81,7 @@ class UpworkScraper(BaseScraper):
                     });
                 """)
                 
-                page = context.pages[0] if context.pages else context.new_page()
+                page = context.new_page()
 
                 for topic in topics:
                     watermark_key = f"upwork:{topic}"
@@ -275,7 +278,14 @@ class UpworkScraper(BaseScraper):
                     # Polite crawl delay
                     time.sleep(2.0)
 
-                context.close()
+                try:
+                    context.close()
+                except Exception:
+                    pass
+                try:
+                    browser.close()
+                except Exception:
+                    pass
 
         except Exception as e:
             print(f"Playwright execution error for Upwork: {e}")

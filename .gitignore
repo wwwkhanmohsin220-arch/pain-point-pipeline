@@ -7,3 +7,5 @@ __pycache__/
 *.pyc
 .agents/
 scratch/
+conversation.md
+docs/

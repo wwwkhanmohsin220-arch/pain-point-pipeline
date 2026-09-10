@@ -24,6 +24,7 @@ class FiverrScraper(BaseScraper):
     def __init__(self, headless: bool = False) -> None:
         super().__init__(source_name="fiverr")
         self.headless = headless
+        self._discovery_cache: Dict[str, Dict[str, str]] = {}
 
     def scrape(self, *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
         """Collect gig records for default or user-provided topics."""
@@ -51,26 +52,77 @@ class FiverrScraper(BaseScraper):
         for topic in topics:
             watermark_key = f"fiverr:{topic}"
             watermark = self._load_watermark(watermark_key)
-            gig_urls = self._discover_gig_urls(topic=topic, limit=limit)
+            gig_urls = self._discover_gig_urls(topic=topic, limit=limit, headless=headless)
 
             print(f"Found {len(gig_urls)} Fiverr gig URLs for topic '{topic}'")
             topic_records: List[Dict[str, Any]] = []
 
             for gig_url in gig_urls[:limit]:
                 print(f"Loading Fiverr gig page: {gig_url}")
-                html = self._fetch_page_html(url=gig_url)
-                if not html:
-                    html = self._load_page_html_with_playwright(url=gig_url, headless=headless)
-                if not html:
-                    continue
+                record = None
 
-                record = self._parse_gig_page(
-                    html=html,
-                    url=gig_url,
-                    topic=topic,
-                    watermark=watermark,
-                    seen_ids=seen_ids,
-                )
+                # In headless mode with search snippet already cached, use it immediately
+                # to avoid prolonged anti-bot challenge delays (Arkose Labs/DataDome)
+                if headless and gig_url in self._discovery_cache:
+                    cached = self._discovery_cache[gig_url]
+                    source_id = f"fiverr_{hashlib.md5(gig_url.encode('utf-8')).hexdigest()}"
+                    if source_id not in seen_ids:
+                        seen_ids.add(source_id)
+                        raw_rec = self.build_record(
+                            source_id=source_id,
+                            source_url=gig_url,
+                            author=cached.get("seller") or "fiverr_seller",
+                            title=cached.get("title") or f"Fiverr gig on {topic}",
+                            text=cached.get("snippet") or cached.get("title"),
+                            normalized_text=cached.get("snippet") or cached.get("title"),
+                            published_at=datetime.now(timezone.utc).isoformat(),
+                            metadata={
+                                "topic": topic,
+                                "seller": cached.get("seller"),
+                                "source": "fiverr",
+                                "extraction_method": "search_snippet_fallback",
+                            },
+                        )
+                        record = normalize_record(raw_rec)
+
+                # If not cached or running in headed mode, try loading the live gig page
+                if not record:
+                    html = self._fetch_page_html(url=gig_url)
+                    if not html and not headless:
+                        html = self._load_page_html_with_playwright(url=gig_url, headless=headless)
+
+                    if html:
+                        record = self._parse_gig_page(
+                            html=html,
+                            url=gig_url,
+                            topic=topic,
+                            watermark=watermark,
+                            seen_ids=seen_ids,
+                        )
+
+                # Fallback to discovery cache if page fetch failed
+                if not record and gig_url in self._discovery_cache:
+                    cached = self._discovery_cache[gig_url]
+                    source_id = f"fiverr_{hashlib.md5(gig_url.encode('utf-8')).hexdigest()}"
+                    if source_id not in seen_ids:
+                        seen_ids.add(source_id)
+                        raw_rec = self.build_record(
+                            source_id=source_id,
+                            source_url=gig_url,
+                            author=cached.get("seller") or "fiverr_seller",
+                            title=cached.get("title") or f"Fiverr gig on {topic}",
+                            text=cached.get("snippet") or cached.get("title"),
+                            normalized_text=cached.get("snippet") or cached.get("title"),
+                            published_at=datetime.now(timezone.utc).isoformat(),
+                            metadata={
+                                "topic": topic,
+                                "seller": cached.get("seller"),
+                                "source": "fiverr",
+                                "extraction_method": "search_snippet_fallback",
+                            },
+                        )
+                        record = normalize_record(raw_rec)
+
                 if record:
                     topic_records.append(record)
 
@@ -78,71 +130,172 @@ class FiverrScraper(BaseScraper):
                 self._update_watermark_from_records(watermark_key, topic_records)
                 records.extend(topic_records)
 
-            time.sleep(2)
+            time.sleep(1)
 
         return records
 
-    def _discover_gig_urls(self, *, topic: str, limit: int) -> List[str]:
-        """Find likely public Fiverr gig URLs through Yahoo search."""
-        query = f'"{topic}" fiverr gig'
-        search_url = f"https://search.yahoo.com/search?p={urllib.parse.quote(query)}"
-        print(f"Discovering Fiverr gig URLs via Yahoo: {search_url}")
+    def _parse_yahoo_search_html(
+        self,
+        *,
+        html: str,
+        limit: int,
+        gig_urls: List[str],
+    ) -> None:
+        """Parse Yahoo search result HTML to extract Fiverr gig URLs, titles, and snippets."""
+        soup = BeautifulSoup(html, "html.parser")
+        links = soup.find_all("a", href=True)
 
+        for a in links:
+            href = a["href"]
+            target_url = ""
+            if "r.search.yahoo.com" in href:
+                match = re.search(r"/RU=([^/]+)", href)
+                if match:
+                    target_url = urllib.parse.unquote(match.group(1))
+            elif "fiverr.com" in href:
+                target_url = href
+
+            if not target_url:
+                continue
+
+            parsed_url = urllib.parse.urlparse(target_url)
+            netloc = parsed_url.netloc.lower()
+            if not (netloc == "fiverr.com" or netloc.endswith(".fiverr.com")):
+                continue
+
+            if "block.fiverr.com" in netloc or "pro.fiverr.com" in netloc:
+                target_url = urllib.parse.urlunparse(
+                    parsed_url._replace(netloc="www.fiverr.com")
+                )
+
+            if not self._is_gig_url(target_url):
+                continue
+
+            target_url = target_url.split("?")[0].split("#")[0].rstrip("/")
+            parts = [p for p in urllib.parse.urlparse(target_url).path.split("/") if p]
+            seller = parts[0] if parts else "fiverr_seller"
+
+            title_el = a.find(["h3", "h4"])
+            clean_title = title_el.get_text().strip() if title_el else a.get_text().strip()
+            clean_title = clean_title.split(" | Fiverr")[0].split(" - Fiverr")[0].strip()
+            if "Fiverr" in clean_title and len(clean_title.split(" ")) > 3:
+                clean_title = re.sub(r"^Fiverr.*?\.com\s*[^\w\s]*\s*", "", clean_title)
+
+            parent_li = a.find_parent("li")
+            desc = ""
+            if parent_li:
+                desc_el = parent_li.find("p") or parent_li.find("div", class_="compText")
+                desc = desc_el.get_text().strip() if desc_el else clean_title
+
+            if target_url not in gig_urls:
+                gig_urls.append(target_url)
+                self._discovery_cache[target_url] = {
+                    "title": clean_title,
+                    "snippet": desc or clean_title,
+                    "seller": seller,
+                }
+            if len(gig_urls) >= limit:
+                break
+
+    def _discover_gig_urls(
+        self,
+        *,
+        topic: str,
+        limit: int,
+        headless: bool = True,
+    ) -> List[str]:
+        """Find likely public Fiverr gig URLs through Yahoo search with unquoted fallback."""
+        queries = [
+            f'"{topic}" fiverr gig',
+            f'{topic} fiverr gig',
+        ]
         gig_urls: List[str] = []
-        try:
-            req = urllib.request.Request(
-                search_url,
-                headers={
-                    "User-Agent": (
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) "
-                        "Chrome/122.0.0.0 Safari/537.36"
-                    )
-                },
-            )
-            with urllib.request.urlopen(req, timeout=15) as response:
-                html = response.read().decode("utf-8", errors="ignore")
 
-            soup = BeautifulSoup(html, "html.parser")
-            links = soup.find_all("a", href=True)
+        for q in queries:
+            if len(gig_urls) >= limit:
+                break
+            search_url = f"https://search.yahoo.com/search?p={urllib.parse.quote(q)}"
+            print(f"Discovering Fiverr gig URLs via Yahoo: {search_url}")
 
-            for a in links:
-                href = a["href"]
-                target_url = ""
-                if "r.search.yahoo.com" in href:
-                    match = re.search(r"/RU=([^/]+)", href)
-                    if match:
-                        target_url = urllib.parse.unquote(match.group(1))
-                elif "fiverr.com" in href:
-                    target_url = href
+            try:
+                time.sleep(1.0)
+                req = urllib.request.Request(
+                    search_url,
+                    headers={
+                        "User-Agent": (
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) "
+                            "Chrome/124.0.0.0 Safari/537.36"
+                        )
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=10) as response:
+                    html = response.read().decode("utf-8", errors="ignore")
+                self._parse_yahoo_search_html(html=html, limit=limit, gig_urls=gig_urls)
+            except Exception as e:
+                print(f"Yahoo discovery note for '{q}': {e}")
 
-                if not target_url:
-                    continue
-
-                # Ensure it's a fiverr.com domain and check the host
-                parsed_url = urllib.parse.urlparse(target_url)
-                netloc = parsed_url.netloc.lower()
-                if not (netloc == "fiverr.com" or netloc.endswith(".fiverr.com")):
-                    continue
-
-                # Normalize block.fiverr.com or pro.fiverr.com -> www.fiverr.com
-                if "block.fiverr.com" in netloc or "pro.fiverr.com" in netloc:
-                    target_url = urllib.parse.urlunparse(
-                        parsed_url._replace(netloc="www.fiverr.com")
-                    )
-
-                if not self._is_gig_url(target_url):
-                    continue
-
-                target_url = target_url.split("?")[0].split("#")[0].rstrip("/")
-                if target_url not in gig_urls:
-                    gig_urls.append(target_url)
-                if len(gig_urls) >= limit:
-                    break
-        except Exception as e:
-            print(f"Error discovering Fiverr gigs via Yahoo: {e}")
+        # If fast urllib yielded no gigs (e.g. INKApi 500 error), use Playwright
+        if not gig_urls:
+            print(f"Yahoo urllib returned 0 gigs for topic '{topic}'. Falling back to Playwright Yahoo discovery.")
+            self._discover_gig_urls_via_playwright(topic=topic, limit=limit, headless=headless, gig_urls=gig_urls)
 
         return gig_urls
+
+    def _discover_gig_urls_via_playwright(
+        self,
+        *,
+        topic: str,
+        limit: int,
+        headless: bool = True,
+        gig_urls: List[str],
+    ) -> None:
+        """Run Yahoo search through Playwright when plain urllib is blocked."""
+        queries = [
+            f'"{topic}" fiverr gig',
+            f'{topic} fiverr gig',
+        ]
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(
+                    headless=headless,
+                    args=[
+                        "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-gpu",
+                        "--disable-blink-features=AutomationControlled",
+                    ],
+                )
+                context = browser.new_context(
+                    user_agent=(
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/124.0.0.0 Safari/537.36"
+                    ),
+                    viewport={"width": 1920, "height": 1080},
+                )
+                page = context.new_page()
+                for q in queries:
+                    if len(gig_urls) >= limit:
+                        break
+                    search_url = f"https://search.yahoo.com/search?p={urllib.parse.quote(q)}"
+                    try:
+                        page.goto(search_url, timeout=20000, wait_until="domcontentloaded")
+                        page.wait_for_timeout(1000)
+                        html = page.content()
+                        self._parse_yahoo_search_html(html=html, limit=limit, gig_urls=gig_urls)
+                    except Exception as e:
+                        print(f"Playwright Yahoo search note for '{q}': {e}")
+                try:
+                    context.close()
+                except Exception:
+                    pass
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+        except Exception as e:
+            print(f"Playwright discovery failed for topic '{topic}': {e}")
 
     def _fetch_page_html(self, *, url: str) -> Optional[str]:
         """Fetch a Fiverr page over HTTP before falling back to Playwright."""
@@ -159,7 +312,7 @@ class FiverrScraper(BaseScraper):
                     "Accept-Language": "en-US,en;q=0.9",
                 },
             )
-            with urllib.request.urlopen(req, timeout=20) as response:
+            with urllib.request.urlopen(req, timeout=10) as response:
                 html = response.read().decode("utf-8", errors="ignore")
             if self._looks_blocked(title="", html=html):
                 return None
@@ -184,7 +337,7 @@ class FiverrScraper(BaseScraper):
                     user_agent=(
                         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                         "AppleWebKit/537.36 (KHTML, like Gecko) "
-                        "Chrome/122.0.0.0 Safari/537.36"
+                        "Chrome/124.0.0.0 Safari/537.36"
                     ),
                     viewport={"width": 1920, "height": 1080},
                 )
@@ -196,35 +349,39 @@ class FiverrScraper(BaseScraper):
                     """
                 )
                 page = context.new_page()
-                html = self._load_page_html(page=page, url=url)
-                browser.close()
+                try:
+                    html = self._load_page_html(page=page, url=url)
+                finally:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+                    try:
+                        browser.close()
+                    except Exception:
+                        pass
                 return html
         except Exception as e:
-            print(f"Playwright fallback failed for Fiverr page {url}: {e}")
+            print(f"Playwright fallback note for Fiverr page {url}: {e}")
             return None
 
     def _load_page_html(self, *, page: Any, url: str) -> Optional[str]:
-        """Load a Fiverr page with a few retries and return its HTML."""
-        for attempt in range(3):
+        """Load a Fiverr page and return its HTML, or None if blocked/challenged."""
+        for attempt in range(2):
             try:
-                page.goto(url, timeout=45000, wait_until="domcontentloaded")
-                page.wait_for_timeout(4000)
-
-                for _ in range(3):
-                    page.evaluate("window.scrollBy(0, 900)")
-                    page.wait_for_timeout(700)
+                page.goto(url, timeout=15000, wait_until="domcontentloaded")
+                page.wait_for_timeout(2000)
 
                 title = (page.title() or "").lower()
                 html = page.content()
                 if self._looks_blocked(title=title, html=html):
-                    print("Fiverr challenge or block page detected; waiting before retry.")
-                    page.wait_for_timeout(5000)
-                    continue
+                    print(f"Fiverr challenge or block page detected for {url}. Falling back to search snippet.")
+                    return None
 
                 return html
             except Exception as e:
                 print(f"Error loading Fiverr page {url} (attempt {attempt + 1}): {e}")
-                page.wait_for_timeout(2000)
+                page.wait_for_timeout(1000)
         return None
 
     def _parse_gig_page(
@@ -431,6 +588,9 @@ class FiverrScraper(BaseScraper):
         if not url or "fiverr.com/" not in url:
             return False
         parsed = urllib.parse.urlparse(url)
+        netloc = parsed.netloc.lower()
+        if netloc not in ("fiverr.com", "www.fiverr.com"):
+            return False
         parts = [part for part in parsed.path.split("/") if part]
         if len(parts) != 2:
             return False
@@ -443,6 +603,9 @@ class FiverrScraper(BaseScraper):
             "pages",
             "business",
             "pro",
+            "cat",
+            "hc",
+            "help",
             "resources",
             "logo-maker",
         }
@@ -450,11 +613,15 @@ class FiverrScraper(BaseScraper):
 
     def _looks_blocked(self, *, title: str, html: str) -> bool:
         lowered = html.lower()
+        title_lower = (title or "").lower()
         blocked_terms = [
             "captcha",
             "are you human",
             "access denied",
             "temporarily unavailable",
             "checking your browser",
+            "it needs a human touch",
+            "complete the task and we'll get you right back",
+            "datadome",
         ]
-        return any(term in title or term in lowered for term in blocked_terms)
+        return any(term in title_lower or term in lowered for term in blocked_terms)
